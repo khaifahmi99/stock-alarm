@@ -1,28 +1,26 @@
 import os
 import time
 import json
-import resend
+import math
+import argparse
+import asyncio
+from numbers import Real
+
 from dotenv import load_dotenv
 load_dotenv()
-import asyncio
 from prisma import Prisma
-import argparse
 
 from ticker.api import get_prices, get_tickers, get_recommendations, get_percentage_change, get_moving_averages, get_valuation_measures
 
-RESEND_API_KEY = os.environ['RESEND_API_KEY']
-PRIMARY_RECEPIENT = os.environ['PRIMARY_RECEPIENT']
-
-DEBUG_RECEPIENT = os.environ['DEBUG_RECEPIENT']
-
-DATABASE_URL = os.environ['DATABASE_URL']
+DATABASE_URL = os.environ.get('DATABASE_URL') or None
+DATA_DIR = os.environ.get('DATA_DIR') or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data')
 
 
 def parse_watchlist(file_path):
     try:
         with open(file_path) as f:
             data = json.load(f)
-            
+
         watchlist = []
         for item in data['watchlist']:
             watchlist.append(item)
@@ -41,86 +39,53 @@ def build_default_recommendations():
         'strongSell': 0,
         'total': 0,
     }
-def build_stock_table(items):
-    table = '<table border="1" cellpadding="6" cellspacing="0" style="border-collapse:collapse;">'
-    table += '<thead><tr><th>Ticker</th><th>Price</th><th>Threshold Cross</th><th>MA50</th><th>MA50 Value</th><th>MA200</th><th>MA200 Value</th><th>Mkt Cap</th><th>Trailing P/E</th><th>Forward P/E</th><th>P/B</th><th>EV/EBITDA</th></tr></thead>'
-    table += '<tbody>'
-    for item in items:
-        price = item['price']
-        ma50 = item.get('ma50')
-        ma200 = item.get('ma200')
-        ma50_arrow = '🔼' if ma50 is not None and price > ma50 else '🔻'
-        ma200_arrow = '🔼' if ma200 is not None and price > ma200 else '🔻'
-        ma50_value = ma50 if ma50 is not None else 'N/A'
-        ma200_value = ma200 if ma200 is not None else 'N/A'
-        threshold_cross = '{}/{}'.format(len(item['thresholds_reached']), len(item['thresholds_configured']))
-        ticker_link = '<a href="https://finance.yahoo.com/quote/{}" target="_blank">{}</a>'.format(item['symbol'], item['symbol'])
-        vm = item.get('valuation', {}) or {}
-        table += '<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>'.format(
-            ticker_link, price, threshold_cross, ma50_arrow, ma50_value, ma200_arrow, ma200_value,
-            vm.get('marketCap') or 'N/A',
-            vm.get('trailingPE') or 'N/A',
-            vm.get('forwardPE') or 'N/A',
-            vm.get('priceToBook') or 'N/A',
-            vm.get('evToEbitda') or 'N/A',
-        )
-    table += '</tbody></table>'
-    return table
 
-def send_email(lower_items, upper_items, skip = False):
+def watchlist_key(file_path):
+    name = os.path.splitext(os.path.basename(file_path))[0]
+    if name.startswith('watchlist-'):
+        return name[len('watchlist-'):]
+    return name
+
+def json_safe(value):
+    '''Convert numpy/pandas values (and NaN/Inf) into JSON serialisable values.'''
+    if isinstance(value, dict):
+        return {key: json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(item) for item in value]
+    if value is None or isinstance(value, (str, bool)):
+        return value
+    if isinstance(value, Real):
+        number = float(value)
+        return None if math.isnan(number) or math.isinf(number) else number
+    try:
+        number = float(value)
+        return None if math.isnan(number) or math.isinf(number) else number
+    except (TypeError, ValueError):
+        return str(value)
+
+def write_run_data(file_path, entries, lower_selected, upper_selected, skip=False):
     if skip:
-        print('[DEBUG] Skipping send_email(skip = True)')
+        print('[DEBUG] Skipping write_run_data(skip = True)')
         return
 
-    body = ''
-    if len(lower_items) > 0:
-        body += "<p>The following stocks have dropped below the threshold:</p>"
-        body += build_stock_table(lower_items)
-        body += "<br />"
-    if len(upper_items) > 0:
-        body += "<p>These stocks have increased above the threshold:</p>"
-        body += build_stock_table(upper_items)
-        body += "<br />"
+    key = watchlist_key(file_path)
+    os.makedirs(DATA_DIR, exist_ok=True)
+    destination = os.path.join(DATA_DIR, f'{key}.json')
 
-    body += "<br />"
-    body += "<br />"
-    body += "<p>This email was sent automatically by the Stock Price Alert App.</p>"
-    body += "<p>Thank you for using the Stock Price Alert App.</p>"
-    body += "<p>Thank you!</p>"
-    body += "<p>The Stock Price Alert App Team</p>"
-
-    params = {
-        "from": "MarketNotification <app-market-notification@resend.dev>",
-        "to": [PRIMARY_RECEPIENT],
-        "subject": "Threshold Reached",
-        "html": body,
+    payload = {
+        'generatedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        'watchlist': os.path.basename(file_path),
+        'entries': entries,
+        'comparison': {
+            'lower': [item['symbol'] for item in lower_selected],
+            'upper': [item['symbol'] for item in upper_selected],
+        },
     }
 
-    email = resend.Emails.send(params)
-    print(email)
+    with open(destination, 'w') as f:
+        json.dump(json_safe(payload), f, indent=2, allow_nan=False)
 
-def send_debug_email(errors, skip = False):
-    if skip:
-        print('[DEBUG] Skipping send_debug_email(skip = True)')
-        return
-    
-    body = "<p>The following stocks have encountered errors:</p>"
-    body += "<ul>"
-    for item in errors:
-        body += "<li>{} ({})</li>".format(item['symbol'], item['error'])
-    body += "</ul>"
-    body += "</hr>"
-    body += "<p>You are notified because you are included in the DEBUG RECEPIENT.</p>"
-
-    params = {
-        "from": "[DEV] MarketNotification <dev-market-notification@resend.dev>",
-        "to": [DEBUG_RECEPIENT],
-        "subject": "Error Encountered",
-        "html": body,
-    }
-
-    email = resend.Emails.send(params)
-    print(email)
+    print(f'[WEB] Wrote latest run data to {destination}')
 
 async def open_database(skip = False):
     if skip:
@@ -187,7 +152,6 @@ async def main(file_path, skip = False) -> None:
     print(f"[INFO] Input File: {file_path}")
     print("")
 
-    resend.api_key = RESEND_API_KEY
     timestamp_iso = time.strftime('%Y-%m-%d %H:%M:%S')
     print(f'[{timestamp_iso}] Stock Price Alert')
     watchlist = parse_watchlist(file_path)
@@ -196,7 +160,7 @@ async def main(file_path, skip = False) -> None:
     lower_selected = []
     errors = []
 
-    metadata = []
+    run_entries = {}
 
     db = await open_database(skip = skip)
     symbols = [item['symbol'] for item in watchlist]
@@ -219,6 +183,18 @@ async def main(file_path, skip = False) -> None:
         ma50 = moving_average['ma50']
         ma200 = moving_average['ma200']
         valuation = valuation_measures.get(symbol)
+        reached = {'lower': [], 'upper': []}
+
+        entry = {
+            'price': price,
+            'percentageChange': percentage_change,
+            'ma50': ma50,
+            'ma200': ma200,
+            'valuation': valuation,
+            'recommendations': recommendations,
+            'reached': reached,
+        }
+
         try:
             if price is not None:
                 change_display = percentage_change * 100 if percentage_change is not None else 'N/A'
@@ -228,7 +204,7 @@ async def main(file_path, skip = False) -> None:
 
                 upper_thresholds = item['thresholds']['upper']
                 lower_thresholds = item['thresholds']['lower']
-                
+
                 print(f'[{symbol} (${price})] Checking price change (lower)')
                 lower_threshold_count = len(lower_thresholds)
                 if lower_threshold_count > 0:
@@ -240,6 +216,7 @@ async def main(file_path, skip = False) -> None:
                         else:
                             print(f'Above threshold (${threshold}), ignoring...')
                     if len(threshold_reached) > 0:
+                        reached['lower'] = threshold_reached
                         lower_selected.append({
                             'symbol': symbol,
                             'price': price,
@@ -261,6 +238,7 @@ async def main(file_path, skip = False) -> None:
                         else:
                             print(f'Below threshold (${threshold}), ignoring...')
                     if len(threshold_reached) > 0:
+                        reached['upper'] = threshold_reached
                         upper_selected.append({
                             'symbol': symbol,
                             'price': price,
@@ -272,43 +250,32 @@ async def main(file_path, skip = False) -> None:
                         })
 
                 print('---------------------------------------------------------------')
-
-                metadata.append({
-                    'code': symbol,
-                    'currentPrice': price,
-                    'thresholds': {
-                        'upper': upper_thresholds,
-                        'lower': lower_thresholds,
-                    },
-                    'recommendations': recommendations
-                })
             else:
                 print(f'[{symbol}] Price data is unavailable. Skipping ticker and recording an error instead of failing the run.')
+                entry['error'] = 'Price data unavailable'
                 errors.append({ 'symbol': symbol, 'error': 'Price data unavailable', 'fatal': False })
-            
+
         except Exception as e:
             print(f'[{symbol}] Internal error: {e}')
+            entry['error'] = 'Internal Error'
             errors.append({ 'symbol': symbol, 'error': 'Internal Error', 'stack': str(e), 'fatal': True })
 
+        run_entries[symbol] = entry
         time.sleep(5)
 
     await close_database(db, skip = skip)
 
-    if len(metadata) > 0 and not skip:
-        with open('metadata.json', 'w') as f:
-            json.dump(metadata, f)
+    lower_selected.sort(key=lambda x: len(x['thresholds_reached']) / len(x['thresholds_configured']), reverse=True)
+    upper_selected.sort(key=lambda x: len(x['thresholds_reached']) / len(x['thresholds_configured']), reverse=True)
 
     if len(lower_selected) > 0 or len(upper_selected) > 0:
-        print('Sending email...')
-        lower_selected.sort(key=lambda x: len(x['thresholds_reached']) / len(x['thresholds_configured']), reverse=True)
-        upper_selected.sort(key=lambda x: len(x['thresholds_reached']) / len(x['thresholds_configured']), reverse=True)
-        send_email(lower_selected, upper_selected, skip = skip)
+        print(f'[WEB] {len(lower_selected)} stock(s) dropped below and {len(upper_selected)} stock(s) rose above their thresholds')
     else:
         print('No stocks reached the threshold')
 
+    write_run_data(file_path, run_entries, lower_selected, upper_selected, skip = skip)
+
     if len(errors) > 0:
-        print('[ERROR] Sending debug email...')
-        send_debug_email(errors, skip = skip)
         fatal_errors = [error for error in errors if error.get('fatal', True)]
         if len(fatal_errors) > 0:
             print('[FIN] Fail')

@@ -1,0 +1,47 @@
+name: stock-alarm
+
+services:
+  web:
+    build:
+      context: .
+    image: stock-alarm:local
+    container_name: stock-alarm-web
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      DATA_DIR: /app/data
+      DATABASE_URL: ${DATABASE_URL:-}
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  collector:
+    build:
+      context: .
+    image: stock-alarm:local
+    container_name: stock-alarm-collector
+    restart: unless-stopped
+    init: true
+    command: ["python", "collector.py"]
+    environment:
+      DATA_DIR: /app/data
+      DATABASE_URL: ${DATABASE_URL:-}
+      US_CHECK_HOUR_UTC: ${US_CHECK_HOUR_UTC:-14}
+      US_CHECK_MINUTE_UTC: ${US_CHECK_MINUTE_UTC:-30}
+      AU_CHECK_HOUR_UTC: ${AU_CHECK_HOUR_UTC:-2}
+      AU_CHECK_MINUTE_UTC: ${AU_CHECK_MINUTE_UTC:-30}
+    volumes:
+      - ./data:/app/data

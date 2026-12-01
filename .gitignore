@@ -1,8 +1,9 @@
-bin
-include
-lib
-lib64
-pyvenv.cfg
+# Python virtualenv (anchored so it does not ignore web/src/lib)
+/bin
+/include
+/lib
+/lib64
+/pyvenv.cfg
 __pycache__
 
 .env
@@ -11,4 +12,4 @@ exec.sh
 log.txt
 
 node_modules
-data
+/data
